@@ -1206,42 +1206,49 @@ def run_worker(j, loop):
         if IMAGE_BACKEND == "gpu-b":
             # GPU-маршрут: sd-cli (CUDA-сборка) на B (P40), PNG возвращается scp'ом.
             # Замер 16.12: 512/4 = 18.6с, 768/8 = 47с. Канон ssh/scp — как music gpu-b.
-            rdir = "/tmp/img-bff"
-            rout = f"{rdir}/{jid}.png"
-            remote_cmd = (
-                "mkdir -p " + rdir + " && export LD_LIBRARY_PATH=/usr/local/cuda/lib64:$LD_LIBRARY_PATH "
-                "CUDA_VISIBLE_DEVICES=" + IMAGE_GPU_DEVICE + " && " +
-                str(Path.home() / "briix-media/stable-diffusion.cpp/build/bin/sd-cli") +
-                " " + " ".join(args_common) +
-                f" --offload-to-cpu -W {w} -H {h} -o {rout} -p {shlex.quote(j['prompt'])}"
-            )
-            proc = subprocess.Popen(
-                ["ssh", "-F", str(Path.home() / ".ssh" / "config"), "-o", "BatchMode=yes", GPU_HOST, remote_cmd],
-                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True)
-            PROCS[jid] = proc
+            # Fallback: B живёт своей жизнью (был мёртв 14–16.12 незамеченным) — любой
+            # сбой GPU-пути (ssh/rc/scp/таймаут) НЕ роняет джобу, а уходит в CPU-A ниже.
             try:
-                _, err = proc.communicate(timeout=timeout)
-                rc = proc.returncode
-            except subprocess.TimeoutExpired:
-                kill_tree(proc)
-                proc.communicate()
-                raise TimeoutError(f"{jtype} gpu worker exceeded {timeout}s and was killed")
-            finally:
-                PROCS.pop(jid, None)
-            if rc != 0:
-                tail = (err or b"")[-300:].decode("utf-8", "replace")
-                raise RuntimeError(f"gpu worker exit {rc}: {tail}")
-            scp = subprocess.run(
-                ["scp", "-q", "-F", str(Path.home() / ".ssh" / "config"), "-o", "BatchMode=yes",
-                 f"{GPU_HOST}:{rout}", str(out)], timeout=120,
-                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-            # поток-воркер блокирующий — уборка за собой прямо здесь
-            subprocess.run(["ssh", "-F", str(Path.home() / ".ssh" / "config"), "-o", "BatchMode=yes",
-                            GPU_HOST, f"rm -f {rout}"],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
-            if scp.returncode != 0 or not out.exists():
-                raise RuntimeError(f"gpu scp failed rc={scp.returncode}: {(scp.stderr or b'')[-200:].decode('utf-8', 'replace')}")
-            return
+                rdir = "/tmp/img-bff"
+                rout = f"{rdir}/{jid}.png"
+                remote_cmd = (
+                    "mkdir -p " + rdir + " && export LD_LIBRARY_PATH=/usr/local/cuda/lib64:$LD_LIBRARY_PATH "
+                    "CUDA_VISIBLE_DEVICES=" + IMAGE_GPU_DEVICE + " && " +
+                    str(Path.home() / "briix-media/stable-diffusion.cpp/build/bin/sd-cli") +
+                    " " + " ".join(args_common) +
+                    f" --offload-to-cpu -W {w} -H {h} -o {rout} -p {shlex.quote(j['prompt'])}"
+                )
+                proc = subprocess.Popen(
+                    ["ssh", "-F", str(Path.home() / ".ssh" / "config"), "-o", "BatchMode=yes", GPU_HOST, remote_cmd],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True)
+                PROCS[jid] = proc
+                try:
+                    _, err = proc.communicate(timeout=timeout)
+                    rc = proc.returncode
+                except subprocess.TimeoutExpired:
+                    kill_tree(proc)
+                    proc.communicate()
+                    raise TimeoutError(f"{jtype} gpu worker exceeded {timeout}s and was killed")
+                finally:
+                    PROCS.pop(jid, None)
+                if rc != 0:
+                    tail = (err or b"")[-300:].decode("utf-8", "replace")
+                    raise RuntimeError(f"gpu worker exit {rc}: {tail}")
+                scp = subprocess.run(
+                    ["scp", "-q", "-F", str(Path.home() / ".ssh" / "config"), "-o", "BatchMode=yes",
+                     f"{GPU_HOST}:{rout}", str(out)], timeout=120,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                # поток-воркер блокирующий — уборка за собой прямо здесь
+                subprocess.run(["ssh", "-F", str(Path.home() / ".ssh" / "config"), "-o", "BatchMode=yes",
+                                GPU_HOST, f"rm -f {rout}"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+                if scp.returncode != 0 or not out.exists():
+                    raise RuntimeError(f"gpu scp failed rc={scp.returncode}: {(scp.stderr or b'')[-200:].decode('utf-8', 'replace')}")
+                return
+            except Exception as e:  # noqa: BLE001 — фолбэк осознанный
+                log(f"gpu-b image failed ({type(e).__name__}), fallback to cpu-a: {j['id']}")
+                if j.get("status") == "cancelled":
+                    raise
         cmd = [str(SD_CLI)] + args_common + ["--threads", str(THREAD_BUDGET), "--offload-to-cpu",
                "-W", str(w), "-H", str(h), "-o", str(out), "-p", j["prompt"]]
     elif jtype == "music":

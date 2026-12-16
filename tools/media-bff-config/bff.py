@@ -9,6 +9,7 @@ import hashlib
 import json
 import re
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -87,6 +88,11 @@ VOCAL_MODELS = {
 # GPU-стенде B (10.10.0.98) по ssh, WAV возвращается scp'ом. musicgen
 # (инструментал) всегда на A CPU — GPU-версию musicgen не строили.
 MUSIC_BACKEND = os.environ.get("MUSIC_BACKEND", "cpu-a")
+# IMAGE_BACKEND (решение координатора 16.12, стенд B оживлён): "cpu-a" (дефолт) |
+# "gpu-b" — image-воркеры выполняются на GPU-стендe B (P40, CUDA 0) по ssh,
+# PNG возвращается scp'ом. Замер 16.12: 512/4 = 18.6с, 768/8 = 47с (CPU-A: 4 мин / 77 мин).
+IMAGE_BACKEND = os.environ.get("IMAGE_BACKEND", "cpu-a")
+IMAGE_GPU_DEVICE = os.environ.get("IMAGE_GPU_DEVICE", "0")
 GPU_HOST = "badai@10.10.0.98"
 GPU_ACE_DIR = "~/briix-media/acestep/acestep.cpp"
 GPU_TIME = {"ace-step-flash": 120, "ace-step-pro": 300}  # GPU-реальность 24-40с + сеть
@@ -504,7 +510,19 @@ async def create_job(request):
     parent = params.get("parent_job_id")
     if parent is not None and (not isinstance(parent, str)
                                or not (1 <= len(parent.strip()) <= 64)):
-        return envelope(400, "params.parent_job_id — строка 1..64 символов.", "bad_params", request)
+        return envelope(400, "params.parent_job_id — строка 1..64 символа.", "bad_params", request)
+    # Качество image (infra 16.12): width/height — 320..1024 кратно 64 (дефолт 512),
+    # steps 1..12 (дефолт 4). seed один и тот же контракт (выше) — для image тоже работает.
+    if jtype == "image":
+        for _k in ("width", "height"):
+            _v = params.get(_k)
+            if _v is not None and (isinstance(_v, bool) or not isinstance(_v, int)
+                                   or _v < 320 or _v > 1024 or _v % 64 != 0):
+                return envelope(400, f"params.{_k} — целое 320..1024, кратно 64.", "bad_params", request)
+        _st = params.get("steps")
+        if _st is not None and (isinstance(_st, bool) or not isinstance(_st, int)
+                                or not (1 <= _st <= 12)):
+            return envelope(400, "params.steps — целое 1..12.", "bad_params", request)
 
     # Модерация (до очереди): prompt + lyrics для vocal.
     mod_text = prompt if jtype != "music" else prompt + "\n" + str(params.get("lyrics") or "")
@@ -631,6 +649,9 @@ def _job_public(j):
         out_params["lyrics"] = params["lyrics"][:MAX_LYRICS]
     if isinstance(params.get("seed"), int) and not isinstance(params.get("seed"), bool):
         out_params["seed"] = params["seed"]
+    for _k in ("width", "height", "steps"):
+        if isinstance(params.get(_k), int) and not isinstance(params.get(_k), bool):
+            out_params[_k] = params[_k]
     if isinstance(params.get("parent_job_id"), str):
         out_params["parent_job_id"] = params["parent_job_id"]
     out = {
@@ -746,6 +767,11 @@ async def cancel_job(request):
                     asyncio.ensure_future(asyncio.create_subprocess_exec(
                         "ssh", "-F", str(Path.home() / ".ssh" / "config"), "-o", "BatchMode=yes", GPU_HOST,
                         f"pkill -f 'run-bff/" + j["id"] + "' || true"))
+                if IMAGE_BACKEND == "gpu-b" and j["type"] == "image":
+                    # ssh-смерть не убивает удалённый sd-cli — добиваем на B
+                    asyncio.ensure_future(asyncio.create_subprocess_exec(
+                        "ssh", "-F", str(Path.home() / ".ssh" / "config"), "-o", "BatchMode=yes", GPU_HOST,
+                        f"pkill -f 'img-bff/{j['id']}' || true"))
                 log(f"killed process group for {key} on cancel")
         save_jobs()
     log(f"cancelled {j['id']}")
@@ -1161,12 +1187,70 @@ def run_worker(j, loop):
     out = RESULTS / f"{jid}{ext}"
     RESULTS.mkdir(parents=True, exist_ok=True)
     if jtype == "image":
-        cmd = [str(SD_CLI), "--diffusion-model", str(Path.home() / "briix-media/models/flux-2-klein-4b-Q8_0.gguf"),
-               "--vae", str(Path.home() / "briix-media/models/full_encoder_small_decoder.safetensors"),
-               "--llm", str(Path.home() / "briix-media/models/Qwen3-4B-Q6_K.gguf"),
-               "--cfg-scale", "1.0", "--steps", "4", "--threads", str(THREAD_BUDGET), "--offload-to-cpu",
-               "-o", str(out), "-p", j["prompt"]]
-        timeout = HEAVY_TIMEOUT
+        # Качество image (infra 16.12): width/height (кратно 64, 320..1024),
+        # steps 1..12, seed — общий с music (провалидирован в create_job).
+        # Дефолт = прежнее поведение (512x512, 4 шага, случайный seed).
+        ip = j.get("params", {})
+        w, h = ip.get("width", 512), ip.get("height", 512)
+        steps = ip.get("steps", 4)
+        args_common = ["--diffusion-model", str(Path.home() / "briix-media/models/flux-2-klein-4b-Q8_0.gguf"),
+                       "--vae", str(Path.home() / "briix-media/models/full_encoder_small_decoder.safetensors"),
+                       "--llm", str(Path.home() / "briix-media/models/Qwen3-4B-Q6_K.gguf"),
+                       "--cfg-scale", "1.0", "--steps", str(steps)]
+        if isinstance(ip.get("seed"), int) and not isinstance(ip.get("seed"), bool):
+            args_common += ["--seed", str(ip["seed"])]
+        # Таймаут масштабируется по пикселям и шагам (базовые 480 с = 512x512x4).
+        # Замер 16.12: 768x768x8 на CPU-A под нагрузкой = ~77 мин (PNG готов, exit 0),
+        # поэтому кап 5400 с — запас на конкуренцию с fonotext-конвейером.
+        timeout = max(HEAVY_TIMEOUT, min(int(HEAVY_TIMEOUT * (steps / 4) * ((w * h) / (512 * 512))) + 120, 5400))
+        if IMAGE_BACKEND == "gpu-b":
+            # GPU-маршрут: sd-cli (CUDA-сборка) на B (P40), PNG возвращается scp'ом.
+            # Замер 16.12: 512/4 = 18.6с, 768/8 = 47с. Канон ssh/scp — как music gpu-b.
+            # Fallback: B живёт своей жизнью (был мёртв 14–16.12 незамеченным) — любой
+            # сбой GPU-пути (ssh/rc/scp/таймаут) НЕ роняет джобу, а уходит в CPU-A ниже.
+            try:
+                rdir = "/tmp/img-bff"
+                rout = f"{rdir}/{jid}.png"
+                remote_cmd = (
+                    "mkdir -p " + rdir + " && export LD_LIBRARY_PATH=/usr/local/cuda/lib64:$LD_LIBRARY_PATH "
+                    "CUDA_VISIBLE_DEVICES=" + IMAGE_GPU_DEVICE + " && " +
+                    str(Path.home() / "briix-media/stable-diffusion.cpp/build/bin/sd-cli") +
+                    " " + " ".join(args_common) +
+                    f" --offload-to-cpu -W {w} -H {h} -o {rout} -p {shlex.quote(j['prompt'])}"
+                )
+                proc = subprocess.Popen(
+                    ["ssh", "-F", str(Path.home() / ".ssh" / "config"), "-o", "BatchMode=yes", GPU_HOST, remote_cmd],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True)
+                PROCS[jid] = proc
+                try:
+                    _, err = proc.communicate(timeout=timeout)
+                    rc = proc.returncode
+                except subprocess.TimeoutExpired:
+                    kill_tree(proc)
+                    proc.communicate()
+                    raise TimeoutError(f"{jtype} gpu worker exceeded {timeout}s and was killed")
+                finally:
+                    PROCS.pop(jid, None)
+                if rc != 0:
+                    tail = (err or b"")[-300:].decode("utf-8", "replace")
+                    raise RuntimeError(f"gpu worker exit {rc}: {tail}")
+                scp = subprocess.run(
+                    ["scp", "-q", "-F", str(Path.home() / ".ssh" / "config"), "-o", "BatchMode=yes",
+                     f"{GPU_HOST}:{rout}", str(out)], timeout=120,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                # поток-воркер блокирующий — уборка за собой прямо здесь
+                subprocess.run(["ssh", "-F", str(Path.home() / ".ssh" / "config"), "-o", "BatchMode=yes",
+                                GPU_HOST, f"rm -f {rout}"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+                if scp.returncode != 0 or not out.exists():
+                    raise RuntimeError(f"gpu scp failed rc={scp.returncode}: {(scp.stderr or b'')[-200:].decode('utf-8', 'replace')}")
+                return
+            except Exception as e:  # noqa: BLE001 — фолбэк осознанный
+                log(f"gpu-b image failed ({type(e).__name__}), fallback to cpu-a: {j['id']}")
+                if j.get("status") == "cancelled":
+                    raise
+        cmd = [str(SD_CLI)] + args_common + ["--threads", str(THREAD_BUDGET), "--offload-to-cpu",
+               "-W", str(w), "-H", str(h), "-o", str(out), "-p", j["prompt"]]
     elif jtype == "music":
         # F6: передаём фактический тяжёлый бюджет тредов в CLI.
         cmd = [str(MUSIC_PY), str(MUSIC_CLI), "--prompt", j["prompt"], "--out", str(out),

@@ -504,7 +504,19 @@ async def create_job(request):
     parent = params.get("parent_job_id")
     if parent is not None and (not isinstance(parent, str)
                                or not (1 <= len(parent.strip()) <= 64)):
-        return envelope(400, "params.parent_job_id — строка 1..64 символов.", "bad_params", request)
+        return envelope(400, "params.parent_job_id — строка 1..64 символа.", "bad_params", request)
+    # Качество image (infra 16.12): width/height — 320..1024 кратно 64 (дефолт 512),
+    # steps 1..12 (дефолт 4). seed один и тот же контракт (выше) — для image тоже работает.
+    if jtype == "image":
+        for _k in ("width", "height"):
+            _v = params.get(_k)
+            if _v is not None and (isinstance(_v, bool) or not isinstance(_v, int)
+                                   or _v < 320 or _v > 1024 or _v % 64 != 0):
+                return envelope(400, f"params.{_k} — целое 320..1024, кратно 64.", "bad_params", request)
+        _st = params.get("steps")
+        if _st is not None and (isinstance(_st, bool) or not isinstance(_st, int)
+                                or not (1 <= _st <= 12)):
+            return envelope(400, "params.steps — целое 1..12.", "bad_params", request)
 
     # Модерация (до очереди): prompt + lyrics для vocal.
     mod_text = prompt if jtype != "music" else prompt + "\n" + str(params.get("lyrics") or "")
@@ -631,6 +643,9 @@ def _job_public(j):
         out_params["lyrics"] = params["lyrics"][:MAX_LYRICS]
     if isinstance(params.get("seed"), int) and not isinstance(params.get("seed"), bool):
         out_params["seed"] = params["seed"]
+    for _k in ("width", "height", "steps"):
+        if isinstance(params.get(_k), int) and not isinstance(params.get(_k), bool):
+            out_params[_k] = params[_k]
     if isinstance(params.get("parent_job_id"), str):
         out_params["parent_job_id"] = params["parent_job_id"]
     out = {
@@ -1161,12 +1176,22 @@ def run_worker(j, loop):
     out = RESULTS / f"{jid}{ext}"
     RESULTS.mkdir(parents=True, exist_ok=True)
     if jtype == "image":
+        # Качество image (infra 16.12): width/height (кратно 64, 320..1024),
+        # steps 1..12, seed — общий с music (провалидирован в create_job).
+        # Дефолт = прежнее поведение (512x512, 4 шага, случайный seed).
+        ip = j.get("params", {})
+        w, h = ip.get("width", 512), ip.get("height", 512)
+        steps = ip.get("steps", 4)
         cmd = [str(SD_CLI), "--diffusion-model", str(Path.home() / "briix-media/models/flux-2-klein-4b-Q8_0.gguf"),
                "--vae", str(Path.home() / "briix-media/models/full_encoder_small_decoder.safetensors"),
                "--llm", str(Path.home() / "briix-media/models/Qwen3-4B-Q6_K.gguf"),
-               "--cfg-scale", "1.0", "--steps", "4", "--threads", str(THREAD_BUDGET), "--offload-to-cpu",
-               "-o", str(out), "-p", j["prompt"]]
-        timeout = HEAVY_TIMEOUT
+               "--cfg-scale", "1.0", "--steps", str(steps), "--threads", str(THREAD_BUDGET), "--offload-to-cpu",
+               "-W", str(w), "-H", str(h)]
+        if isinstance(ip.get("seed"), int) and not isinstance(ip.get("seed"), bool):
+            cmd += ["--seed", str(ip["seed"])]
+        cmd += ["-o", str(out), "-p", j["prompt"]]
+        # Таймаут масштабируется по пикселям и шагам (базовые 480 с = 512x512x4).
+        timeout = max(HEAVY_TIMEOUT, min(int(HEAVY_TIMEOUT * (steps / 4) * ((w * h) / (512 * 512))) + 120, 2400))
     elif jtype == "music":
         # F6: передаём фактический тяжёлый бюджет тредов в CLI.
         cmd = [str(MUSIC_PY), str(MUSIC_CLI), "--prompt", j["prompt"], "--out", str(out),

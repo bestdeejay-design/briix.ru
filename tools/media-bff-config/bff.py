@@ -1191,7 +1191,9 @@ def run_worker(j, loop):
             cmd += ["--seed", str(ip["seed"])]
         cmd += ["-o", str(out), "-p", j["prompt"]]
         # Таймаут масштабируется по пикселям и шагам (базовые 480 с = 512x512x4).
-        timeout = max(HEAVY_TIMEOUT, min(int(HEAVY_TIMEOUT * (steps / 4) * ((w * h) / (512 * 512))) + 120, 2400))
+        # Замер 16.12: 768x768x8 на CPU-A под нагрузкой = ~77 мин (PNG готов, exit 0),
+        # поэтому кап 5400 с — запас на конкуренцию с fonotext-конвейером.
+        timeout = max(HEAVY_TIMEOUT, min(int(HEAVY_TIMEOUT * (steps / 4) * ((w * h) / (512 * 512))) + 120, 5400))
     elif jtype == "music":
         # F6: передаём фактический тяжёлый бюджет тредов в CLI.
         cmd = [str(MUSIC_PY), str(MUSIC_CLI), "--prompt", j["prompt"], "--out", str(out),

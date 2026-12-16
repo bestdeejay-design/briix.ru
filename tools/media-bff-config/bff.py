@@ -93,6 +93,24 @@ MUSIC_BACKEND = os.environ.get("MUSIC_BACKEND", "cpu-a")
 # PNG возвращается scp'ом. Замер 16.12: 512/4 = 18.6с, 768/8 = 47с (CPU-A: 4 мин / 77 мин).
 IMAGE_BACKEND = os.environ.get("IMAGE_BACKEND", "cpu-a")
 IMAGE_GPU_DEVICE = os.environ.get("IMAGE_GPU_DEVICE", "0")
+# Модели image (16.12, решение координатора): выбор клиента через params.model.
+# z-image-turbo (Z-Image Turbo 6B, Apache-2.0) = фотореализм, дефолт для карточек;
+# flux2-klein (FLUX.2-klein 4b) = прежняя модель. Оба на P40: 768/8 ≈ 43-47 с.
+IMAGE_MODELS = {
+    "z-image-turbo": {
+        "diffusion": "z_image_turbo-Q8_0.gguf",
+        "vae": "ae_flux1.safetensors",
+        "llm": "Qwen3-4B-Q6_K.gguf",
+        "default_steps": 8,
+    },
+    "flux2-klein": {
+        "diffusion": "flux-2-klein-4b-Q8_0.gguf",
+        "vae": "full_encoder_small_decoder.safetensors",
+        "llm": "Qwen3-4B-Q6_K.gguf",
+        "default_steps": 4,
+    },
+}
+IMAGE_DEFAULT_MODEL = "z-image-turbo"
 GPU_HOST = "badai@10.10.0.98"
 GPU_ACE_DIR = "~/briix-media/acestep/acestep.cpp"
 GPU_TIME = {"ace-step-flash": 120, "ace-step-pro": 300}  # GPU-реальность 24-40с + сеть
@@ -523,6 +541,9 @@ async def create_job(request):
         if _st is not None and (isinstance(_st, bool) or not isinstance(_st, int)
                                 or not (1 <= _st <= 12)):
             return envelope(400, "params.steps — целое 1..12.", "bad_params", request)
+        _m = params.get("model")
+        if _m is not None and _m not in IMAGE_MODELS:
+            return envelope(400, f"params.model — один из {', '.join(IMAGE_MODELS)}.", "bad_params", request)
 
     # Модерация (до очереди): prompt + lyrics для vocal.
     mod_text = prompt if jtype != "music" else prompt + "\n" + str(params.get("lyrics") or "")
@@ -652,6 +673,8 @@ def _job_public(j):
     for _k in ("width", "height", "steps"):
         if isinstance(params.get(_k), int) and not isinstance(params.get(_k), bool):
             out_params[_k] = params[_k]
+    if j.get("type") == "image" and isinstance(params.get("model"), str):
+        out_params["model"] = params["model"]
     if isinstance(params.get("parent_job_id"), str):
         out_params["parent_job_id"] = params["parent_job_id"]
     out = {
@@ -1192,10 +1215,12 @@ def run_worker(j, loop):
         # Дефолт = прежнее поведение (512x512, 4 шага, случайный seed).
         ip = j.get("params", {})
         w, h = ip.get("width", 512), ip.get("height", 512)
-        steps = ip.get("steps", 4)
-        args_common = ["--diffusion-model", str(Path.home() / "briix-media/models/flux-2-klein-4b-Q8_0.gguf"),
-                       "--vae", str(Path.home() / "briix-media/models/full_encoder_small_decoder.safetensors"),
-                       "--llm", str(Path.home() / "briix-media/models/Qwen3-4B-Q6_K.gguf"),
+        model_name = ip.get("model") or IMAGE_DEFAULT_MODEL
+        spec = IMAGE_MODELS[model_name]
+        steps = ip.get("steps", spec["default_steps"])
+        args_common = ["--diffusion-model", str(Path.home() / "briix-media/models" / spec["diffusion"]),
+                       "--vae", str(Path.home() / "briix-media/models" / spec["vae"]),
+                       "--llm", str(Path.home() / "briix-media/models" / spec["llm"]),
                        "--cfg-scale", "1.0", "--steps", str(steps)]
         if isinstance(ip.get("seed"), int) and not isinstance(ip.get("seed"), bool):
             args_common += ["--seed", str(ip["seed"])]
@@ -1249,6 +1274,16 @@ def run_worker(j, loop):
                 log(f"gpu-b image failed ({type(e).__name__}), fallback to cpu-a: {j['id']}")
                 if j.get("status") == "cancelled":
                     raise
+                # CPU-фолбэк: z-image на CPU непозволительно медленный — деградируем
+                # моделью до klein (в предупреждение джобы), чтобы очередь не стояла.
+                if model_name != "flux2-klein":
+                    spec = IMAGE_MODELS["flux2-klein"]
+                    model_name = "flux2-klein"
+                    args_common = ["--diffusion-model", str(Path.home() / "briix-media/models" / spec["diffusion"]),
+                                   "--vae", str(Path.home() / "briix-media/models" / spec["vae"]),
+                                   "--llm", str(Path.home() / "briix-media/models" / spec["llm"]),
+                                   "--cfg-scale", "1.0", "--steps", str(steps)]
+                    j["warning"] = "gpu-b недоступен: выполнено на CPU моделью flux2-klein вместо " + ip.get("model", IMAGE_DEFAULT_MODEL)
         cmd = [str(SD_CLI)] + args_common + ["--threads", str(THREAD_BUDGET), "--offload-to-cpu",
                "-W", str(w), "-H", str(h), "-o", str(out), "-p", j["prompt"]]
     elif jtype == "music":
